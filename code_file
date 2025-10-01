@@ -1,0 +1,171 @@
+// wmbus_decrypt.cpp
+// AES-128-CMAC KDF (OMS Volume 2) -> AES-128-CBC decrypt example
+// Requires OpenSSL (libssl / libcrypto)
+// Build: g++ -std=c++17 wmbus_decrypt.cpp -o wmbus_decrypt -lcrypto
+
+#include <openssl/evp.h>
+#include <openssl/cmac.h>
+#include <openssl/err.h>
+#include <iostream>
+#include <vector>
+#include <iomanip>
+#include <sstream>
+#include <cctype>
+
+// Utility: convert hex string (possibly with spaces/newlines) to bytes
+std::vector<uint8_t> hexToBytes(const std::string &hexIn) {
+    std::string hex;
+    for (char c : hexIn) if (!isspace((unsigned char)c)) hex.push_back(c);
+    if (hex.size() % 2 != 0) throw std::runtime_error("Hex string has odd length");
+    std::vector<uint8_t> out;
+    out.reserve(hex.size()/2);
+    for (size_t i=0; i<hex.size(); i+=2) {
+        std::string byteStr = hex.substr(i,2);
+        uint8_t b = (uint8_t) std::stoi(byteStr, nullptr, 16);
+        out.push_back(b);
+    }
+    return out;
+}
+
+std::string bytesToHex(const std::vector<uint8_t> &b) {
+    std::ostringstream oss;
+    oss << std::hex << std::setfill('0');
+    for (uint8_t x : b) oss << std::setw(2) << (int)x;
+    return oss.str();
+}
+
+std::string bytesToAscii(const std::vector<uint8_t> &b) {
+    std::string s;
+    for (auto x : b) {
+        if (x >= 0x20 && x <= 0x7E) s.push_back((char)x);
+        else s.push_back('.');
+    }
+    return s;
+}
+
+// Compute AES-CMAC (RFC4493) using OpenSSL CMAC API
+std::vector<uint8_t> aesCmac(const std::vector<uint8_t> &key, const std::vector<uint8_t> &message) {
+    CMAC_CTX *ctx = CMAC_CTX_new();
+    if (!ctx) throw std::runtime_error("CMAC_CTX_new failed");
+
+    const EVP_CIPHER *cipher = EVP_aes_128_cbc(); // AES-128 block cipher for CMAC
+    if (1 != CMAC_Init(ctx, key.data(), (int)key.size(), cipher, nullptr)) {
+        CMAC_CTX_free(ctx);
+        throw std::runtime_error("CMAC_Init failed");
+    }
+    if (1 != CMAC_Update(ctx, message.data(), message.size())) {
+        CMAC_CTX_free(ctx);
+        throw std::runtime_error("CMAC_Update failed");
+    }
+    unsigned char out[16];
+    size_t outlen = 0;
+    if (1 != CMAC_Final(ctx, out, &outlen)) {
+        CMAC_CTX_free(ctx);
+        throw std::runtime_error("CMAC_Final failed");
+    }
+    CMAC_CTX_free(ctx);
+    return std::vector<uint8_t>(out, out + outlen);
+}
+
+// KDF per OMS Volume 2 §9.2.5.7
+// K = CMAC( CSK, DC || C || ID || 07h x7 )
+// - DC is one byte constant (00h for Kenc)
+// - C is message counter bytes (multibyte, same order as in frame)
+// - ID is Device ID (multibyte)
+std::vector<uint8_t> deriveKey_oms(const std::vector<uint8_t> &csk,
+                                   uint8_t derivationConstant,
+                                   const std::vector<uint8_t> &messageCounter,
+                                   const std::vector<uint8_t> &deviceId)
+{
+    // Build input: DC || C || ID || padding (07h x7) to form 16-byte block (or longer if needed)
+    std::vector<uint8_t> input;
+    input.push_back(derivationConstant);
+    input.insert(input.end(), messageCounter.begin(), messageCounter.end());
+    input.insert(input.end(), deviceId.begin(), deviceId.end());
+
+    // Pad the rest of the 16 byte block with 07h values (rule in OMS)
+    while ((input.size() % 16) != 0) {
+        input.push_back(0x07);
+    }
+
+    // Apply CMAC over the input using CSK
+    auto cmac = aesCmac(csk, input);
+    // CMAC output is 16 bytes (128-bit) — use directly as derived key (Kenc or Kmac)
+    return cmac;
+}
+
+// AES-128-CBC decrypt using OpenSSL EVP
+std::vector<uint8_t> aes128_cbc_decrypt(const std::vector<uint8_t> &key,
+                                        const std::vector<uint8_t> &iv,
+                                        const std::vector<uint8_t> &ciphertext)
+{
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (!ctx) throw std::runtime_error("EVP_CIPHER_CTX_new failed");
+    if (1 != EVP_DecryptInit_ex(ctx, EVP_aes_128_cbc(), nullptr, key.data(), iv.data())) {
+        EVP_CIPHER_CTX_free(ctx);
+        throw std::runtime_error("EVP_DecryptInit_ex failed");
+    }
+
+    std::vector<uint8_t> plaintext(ciphertext.size() + AES_BLOCK_SIZE);
+    int outlen1 = 0;
+    if (1 != EVP_DecryptUpdate(ctx, plaintext.data(), &outlen1, ciphertext.data(), (int)ciphertext.size())) {
+        EVP_CIPHER_CTX_free(ctx);
+        throw std::runtime_error("EVP_DecryptUpdate failed");
+    }
+    int outlen2 = 0;
+    if (1 != EVP_DecryptFinal_ex(ctx, plaintext.data() + outlen1, &outlen2)) {
+        EVP_CIPHER_CTX_free(ctx);
+        throw std::runtime_error("EVP_DecryptFinal_ex failed (bad padding / key?)");
+    }
+    plaintext.resize(outlen1 + outlen2);
+    EVP_CIPHER_CTX_free(ctx);
+    return plaintext;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 5) {
+        std::cerr << "Usage:\n"
+                  << "  " << argv[0] << " <CSK_hex> <ciphertext_hex> <device_id_hex> <message_counter_hex>\n\n"
+                  << "Notes:\n"
+                  << " - CSK_hex : 128-bit persistent key (hex, 32 hex chars)\n"
+                  << " - ciphertext_hex : encrypted payload bytes (hex)\n"
+                  << " - device_id_hex : device identification (as present in frame) (hex)\n"
+                  << " - message_counter_hex : message counter used in KDF (big-endian as in frame) (hex)\n\n"
+                  << "Example:\n"
+                  << "  " << argv[0] << " 4255794d3dccfd46953146e701b7db68 <ciphertext_hex> 0011223344556677 00000001\n";
+        return 1;
+    }
+
+    try {
+        std::vector<uint8_t> csk = hexToBytes(argv[1]);
+        std::vector<uint8_t> ciphertext = hexToBytes(argv[2]);
+        std::vector<uint8_t> deviceId = hexToBytes(argv[3]);
+        std::vector<uint8_t> msgCounter = hexToBytes(argv[4]);
+
+        if (csk.size() != 16) {
+            throw std::runtime_error("CSK must be 16 bytes (AES-128 key)");
+        }
+
+        // Derivation constant for Kenc (Encryption from OMS end-device) is 00h (see OMS §9.2.5.3 Table)
+        const uint8_t DC_KENC = 0x00;
+
+        // KDF -> derive Kenc
+        auto Kenc = deriveKey_oms(csk, DC_KENC, msgCounter, deviceId);
+        std::cout << "Derived Kenc: " << bytesToHex(Kenc) << std::endl;
+
+        // For Security Mode 7 (Security Profile B) OMS defines static IV = 16 bytes of 00h
+        // (see OMS Volume2 §9.3.6)
+        std::vector<uint8_t> iv(16, 0x00);
+
+        // Decrypt
+        auto plaintext = aes128_cbc_decrypt(Kenc, iv, ciphertext);
+        std::cout << "Decrypted (hex): " << bytesToHex(plaintext) << std::endl;
+        std::cout << "Decrypted (ascii): " << bytesToAscii(plaintext) << std::endl;
+
+    } catch (const std::exception &ex) {
+        std::cerr << "ERROR: " << ex.what() << std::endl;
+        return 2;
+    }
+    return 0;
+}
